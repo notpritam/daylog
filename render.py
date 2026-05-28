@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from extract import SessionRecord
 
 def _slug(name: str) -> str:
@@ -33,15 +33,85 @@ def _frontmatter(rec: SessionRecord) -> str:
     lines.append("---")
     return "\n".join(lines)
 
+def render_related_section(tags: list[str]) -> str:
+    """Emit a ## Related section with wikilinks to hub notes for each tag.
+
+    Skips the bare 'session' tag and any 'project/*' tags — those are
+    handled elsewhere.
+    """
+    hub_parts = []
+    for tag in tags:
+        if tag == "session":
+            continue
+        if tag.startswith("project/"):
+            continue
+        # tag is like "tech/typescript" → axis=tech, value=typescript
+        hub_parts.append(f"`#{tag}` [[Tags/{tag}]]")
+    if not hub_parts:
+        return ""
+    return "## Related\n\n" + " · ".join(hub_parts)
+
+
+def render_hub_note(axis: str, value: str, sessions: list[dict]) -> str:
+    """Render a hub note for Tags/<axis>/<value>.md.
+
+    Each session dict must have:
+      - path: vault-relative path WITHOUT .md, e.g. Daily/Sessions/2026-05-28-1534-forge
+      - project: project name string
+      - start_time: datetime (timezone-aware)
+      - summary: str (may be empty)
+    Sessions are sorted newest first.
+    """
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    sorted_sessions = sorted(sessions, key=lambda s: s["start_time"], reverse=True)
+
+    fm_lines = [
+        "---",
+        "tags:",
+        "  - hub",
+        f"  - hub/{axis}",
+        f"date_built: '{now_iso}'",
+        "---",
+    ]
+    fm = "\n".join(fm_lines)
+
+    header_lines = [
+        f"# {axis}/{value}",
+        "",
+        f"Auto-generated index of every session tagged `#{axis}/{value}`.",
+        "",
+        f"## Sessions ({len(sorted_sessions)})",
+        "",
+    ]
+
+    session_lines = []
+    for s in sorted_sessions:
+        dt = s["start_time"]
+        date_str = dt.strftime("%Y-%m-%d %H:%M")
+        summary = (s.get("summary") or "").strip()
+        # Skip placeholder text
+        if summary.startswith("_(fill"):
+            summary = ""
+        project = s.get("project", "")
+        if summary:
+            label = f"{project} — {summary}"
+        else:
+            label = project
+        path = s["path"]
+        session_lines.append(f"- {date_str} — [[{path}|{label}]]")
+
+    parts = [fm, ""] + header_lines + session_lines + ["", "<!-- daylog:rebuild-on-sync -->"]
+    return "\n".join(parts) + "\n"
+
+
 def render_session_file(rec: SessionRecord) -> str:
     fm = _frontmatter(rec)
-    daily_link = f"[[Daily/{rec.start_time:%Y-%m-%d}|← Daily note]]"
     proj_link = f"[[Projects/{rec.project_name}|→ Project]]"
     parts = [
         fm,
         f"# {rec.project_name} — {rec.start_time:%Y-%m-%d %H:%M}",
         "",
-        f"{daily_link} · {proj_link}",
+        proj_link,
         "",
         "## Summary",
         rec.summary or "_(fill from session context)_",
@@ -87,6 +157,10 @@ def render_session_file(rec: SessionRecord) -> str:
         parts.extend(f"- {b}" for b in rec.blockers)
     else:
         parts.append("_(none)_")
+    parts.append("")
+    related = render_related_section(rec.tags)
+    if related:
+        parts.append(related)
     return "\n".join(parts) + "\n"
 
 def render_daily_block(rec: SessionRecord) -> str:

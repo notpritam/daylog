@@ -11,7 +11,7 @@ from extract import build_session_record
 from git_info import commits_in_window
 from render import (
     render_session_file, render_daily_block, render_project_block, render_weekly_line,
-    render_daily_tag_index,
+    render_daily_tag_index, render_hub_note,
     session_filename, daily_filename, weekly_filename,
 )
 from state import load_state, mark_processed, is_processed, transcript_sha
@@ -54,7 +54,13 @@ def process_one(transcript_path: Path, project_dir: Path, config: dict) -> dict 
         "session_id": rec.session_id,
         "writes": [
             {"path": session_filename(rec), "mode": "create_or_replace",
-             "content": render_session_file(rec)},
+             "content": render_session_file(rec),
+             "hub_meta": {
+                 "tags": rec.tags,
+                 "project": rec.project_name,
+                 "start_time": rec.start_time,
+                 "summary": rec.summary,
+             }},
             {"path": daily_filename(rec), "mode": "append",
              "content": "\n" + render_daily_block(rec)},
             {"path": f"Projects/{rec.project_name}.md", "mode": "append_under_heading",
@@ -106,6 +112,12 @@ _TAGS_LINE_RE = re.compile(r"^Tags: (.+)$", re.MULTILINE)
 _TAG_ITEM_RE = re.compile(r"#([\w/\-]+)")
 _TAG_INDEX_MARKER = "<!-- daylog:tag-index -->"
 _SESSION_WIKILINK_RE = re.compile(r"\[\[Daily/Sessions/[^|\]]+\|[^\]]+\]\]")
+_HUB_REBUILD_MARKER = "<!-- daylog:rebuild-on-sync -->"
+
+# Regex to parse session lines inside a hub note:  "- 2026-05-28 15:34 — [[path|label]]"
+_HUB_SESSION_LINE_RE = re.compile(
+    r"^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) — \[\[([^\]|]+)(?:\|[^\]]+)?\]\]"
+)
 
 
 def _update_daily_tag_index(file_path: Path) -> None:
@@ -153,6 +165,84 @@ def _update_daily_tag_index(file_path: Path) -> None:
     file_path.write_text(text, encoding="utf-8")
 
 
+def _hub_axes_from_tags(tags: list[str]) -> list[tuple[str, str]]:
+    """Extract (axis, value) pairs from tags, skipping 'session' and 'project/*'."""
+    result = []
+    for tag in tags:
+        if tag == "session":
+            continue
+        if tag.startswith("project/"):
+            continue
+        if "/" in tag:
+            axis, value = tag.split("/", 1)
+            result.append((axis, value))
+    return result
+
+
+def _write_hub_note(
+    vault_root: Path,
+    axis: str,
+    value: str,
+    new_session: dict,
+) -> None:
+    """Write or update a hub note at Tags/<axis>/<value>.md.
+
+    new_session must have: path, project, start_time, summary.
+    """
+    hub_path = vault_root / "Tags" / axis / f"{value}.md"
+    hub_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not hub_path.exists():
+        # First write: single session
+        content = render_hub_note(axis, value, [new_session])
+        hub_path.write_text(content, encoding="utf-8")
+        return
+
+    existing = hub_path.read_text(encoding="utf-8")
+
+    if _HUB_REBUILD_MARKER not in existing:
+        print(
+            f"warning: hub note {hub_path} has no rebuild marker — treating as user-managed, skipping",
+            file=sys.stderr,
+        )
+        return
+
+    # Parse existing session list from the auto-managed section
+    # Find the section between the H1 heading and the marker
+    h1_match = re.search(r"^# .+$", existing, re.MULTILINE)
+    marker_idx = existing.index(_HUB_REBUILD_MARKER)
+    section = existing[h1_match.start() if h1_match else 0 : marker_idx]
+
+    # Collect existing sessions (by path) so we can dedup
+    existing_paths: dict[str, dict] = {}
+    for m in _HUB_SESSION_LINE_RE.finditer(section):
+        date_str, path = m.group(1), m.group(2)
+        # Parse timestamp from the date string
+        try:
+            dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+        except ValueError:
+            dt = datetime.now(timezone.utc)
+        existing_paths[path] = {"path": path, "start_time": dt,
+                                "project": "", "summary": ""}
+
+    # Add new session if not already present
+    if new_session["path"] not in existing_paths:
+        existing_paths[new_session["path"]] = new_session
+
+    # Preserve any user content after the marker
+    user_content_after = existing[marker_idx + len(_HUB_REBUILD_MARKER):]
+
+    all_sessions = list(existing_paths.values())
+    new_content = render_hub_note(axis, value, all_sessions)
+
+    # Append user content (if any non-whitespace content follows marker)
+    stripped_user = user_content_after.strip()
+    if stripped_user:
+        new_content = new_content.rstrip("\n") + "\n" + stripped_user + "\n"
+
+    hub_path.write_text(new_content, encoding="utf-8")
+
+
 def apply_writes(writes: list[dict], vault_root: Path) -> None:
     """Apply a list of write operations to the vault filesystem."""
     daily_notes_written: set[Path] = set()
@@ -170,6 +260,18 @@ def apply_writes(writes: list[dict], vault_root: Path) -> None:
                 )
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+            # Write hub notes for each non-project, non-session tag
+            hub_meta = write.get("hub_meta")
+            if hub_meta and vault_root is not None:
+                sess_path = rel_path.removesuffix(".md")
+                new_session = {
+                    "path": sess_path,
+                    "project": hub_meta["project"],
+                    "start_time": hub_meta["start_time"],
+                    "summary": hub_meta["summary"],
+                }
+                for axis, value in _hub_axes_from_tags(hub_meta["tags"]):
+                    _write_hub_note(vault_root, axis, value, new_session)
 
         elif mode == "append":
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -219,6 +321,117 @@ def apply_writes(writes: list[dict], vault_root: Path) -> None:
         _update_daily_tag_index(daily_path)
 
 
+_FRONTMATTER_TAGS_RE = re.compile(r"^tags:\s*\n((?:  - .+\n)+)", re.MULTILINE)
+_FRONTMATTER_PROJECT_RE = re.compile(r"^project:\s*(.+)$", re.MULTILINE)
+_FRONTMATTER_DATE_RE = re.compile(r"^date:\s*'?(\d{4}-\d{2}-\d{2})'?", re.MULTILINE)
+_FRONTMATTER_TIME_RE = re.compile(r"^time:\s*'?(\d{2}:\d{2})'?", re.MULTILINE)
+_SUMMARY_SECTION_RE = re.compile(r"^## Summary\s*\n(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL)
+
+
+def _parse_session_file(path: Path) -> dict | None:
+    """Parse a session .md file and return hub-relevant metadata, or None on failure."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    # Extract frontmatter block
+    fm_match = re.match(r"^---\n(.*?)\n---", text, re.DOTALL)
+    if not fm_match:
+        return None
+    fm_text = fm_match.group(1)
+
+    # Tags
+    tags_match = _FRONTMATTER_TAGS_RE.search(fm_text)
+    tags: list[str] = []
+    if tags_match:
+        for line in tags_match.group(1).splitlines():
+            tag = line.strip().lstrip("- ").strip()
+            if tag:
+                tags.append(tag)
+
+    # Project
+    proj_match = _FRONTMATTER_PROJECT_RE.search(fm_text)
+    project = proj_match.group(1).strip() if proj_match else path.stem
+
+    # Date + time
+    date_match = _FRONTMATTER_DATE_RE.search(fm_text)
+    time_match = _FRONTMATTER_TIME_RE.search(fm_text)
+    if date_match and time_match:
+        try:
+            start_time = datetime.strptime(
+                f"{date_match.group(1)} {time_match.group(1)}", "%Y-%m-%d %H:%M"
+            ).replace(tzinfo=timezone.utc)
+        except ValueError:
+            start_time = datetime.now(timezone.utc)
+    else:
+        start_time = datetime.now(timezone.utc)
+
+    # Summary (first non-empty, non-placeholder line after ## Summary)
+    summary = ""
+    summary_match = _SUMMARY_SECTION_RE.search(text)
+    if summary_match:
+        raw = summary_match.group(1).strip()
+        if raw and not raw.startswith("_(fill"):
+            summary = raw
+
+    # vault-relative path without .md, under Daily/Sessions/
+    stem = path.stem
+    vault_rel_path = f"Daily/Sessions/{stem}"
+
+    return {
+        "path": vault_rel_path,
+        "project": project,
+        "start_time": start_time,
+        "summary": summary,
+        "tags": tags,
+    }
+
+
+def rebuild_hubs(vault_root: Path) -> None:
+    """Wipe Tags/ and rebuild every hub note from all session files."""
+    sessions_dir = vault_root / "Daily" / "Sessions"
+    if not sessions_dir.exists():
+        print("No Sessions directory found — nothing to rebuild.", file=sys.stderr)
+        return
+
+    # Wipe Tags/ directory
+    tags_root = vault_root / "Tags"
+    if tags_root.exists():
+        import shutil
+        shutil.rmtree(tags_root)
+    tags_root.mkdir(parents=True, exist_ok=True)
+
+    # Walk every session file and parse metadata
+    hub_map: dict[tuple[str, str], list[dict]] = {}
+    session_count = 0
+    for sess_file in sorted(sessions_dir.glob("*.md")):
+        meta = _parse_session_file(sess_file)
+        if not meta:
+            continue
+        session_count += 1
+        for axis, value in _hub_axes_from_tags(meta["tags"]):
+            key = (axis, value)
+            if key not in hub_map:
+                hub_map[key] = []
+            hub_map[key].append({
+                "path": meta["path"],
+                "project": meta["project"],
+                "start_time": meta["start_time"],
+                "summary": meta["summary"],
+            })
+
+    # Write hub notes
+    hub_count = 0
+    for (axis, value), sessions in hub_map.items():
+        hub_path = tags_root / axis / f"{value}.md"
+        hub_path.parent.mkdir(parents=True, exist_ok=True)
+        hub_path.write_text(render_hub_note(axis, value, sessions), encoding="utf-8")
+        hub_count += 1
+
+    print(f"rebuild-hubs: scanned {session_count} sessions, wrote {hub_count} hub notes")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scan", action="store_true")
@@ -234,6 +447,8 @@ def main():
                     help="Apply computed writes directly to the Obsidian vault filesystem")
     ap.add_argument("--vault-root", type=str, default=None,
                     help="Path to Obsidian vault root (overrides config)")
+    ap.add_argument("--rebuild-hubs", action="store_true",
+                    help="Wipe Tags/ and rebuild all hub notes from existing session files")
     args = ap.parse_args()
 
     config = load_config(args.state_dir / "config.json")
@@ -247,6 +462,10 @@ def main():
         vault_root = Path(args.vault_root).expanduser()
     else:
         vault_root = Path(config.get("vault_root", "~/Documents/Obsidian/notpritam")).expanduser()
+
+    if args.rebuild_hubs:
+        rebuild_hubs(vault_root)
+        return
 
     transcripts: list[tuple[Path, Path]] = []
     if args.session:

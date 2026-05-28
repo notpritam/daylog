@@ -198,6 +198,62 @@ def test_apply_does_not_duplicate_daily_block_after_state_reset(tmp_path):
     assert session_link_count == 1, weekly.read_text()
 
 
+def test_apply_writes_hub_notes_for_session_tags(tmp_path):
+    projects_dir = tmp_path / "projects" / "-Users-x-forge"
+    projects_dir.mkdir(parents=True)
+    fixture = ROOT / "tests" / "fixtures" / "sample-transcript.jsonl"
+    (projects_dir / "sess-1.jsonl").write_bytes(fixture.read_bytes())
+    state_dir = tmp_path / "sync"
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    r = subprocess.run(
+        [PYTHON, str(ROOT / "sync.py"), "--scan",
+         "--projects-dir", str(projects_dir.parent),
+         "--state-dir", str(state_dir),
+         "--vault-root", str(vault),
+         "--apply"],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    # At minimum a status hub should exist
+    status_hubs = list((vault / "Tags" / "status").glob("*.md"))
+    assert len(status_hubs) >= 1, list((vault / "Tags").rglob("*"))
+    # Each hub note contains the session wikilink
+    content = status_hubs[0].read_text()
+    assert "Daily/Sessions/" in content
+
+
+def test_rebuild_hubs_wipes_and_regenerates(tmp_path):
+    # Pre-create a stale Tags/ structure
+    vault = tmp_path / "vault"
+    sessions_dir = vault / "Daily" / "Sessions"
+    sessions_dir.mkdir(parents=True)
+    # Write a minimal session file
+    (sessions_dir / "2026-05-28-1534-forge.md").write_text(
+        "---\ntags:\n  - session\n  - project/forge\n  - tech/typescript\n  - status/done\n"
+        "date: '2026-05-28'\ntime: '15:34'\nproject: Forge\nsession_id: x\n"
+        "---\n# Forge — 2026-05-28 15:34\n\n[[Projects/Forge|→ Project]]\n\n## Summary\nDid a thing.\n"
+    )
+    # Stale hub note
+    stale_dir = vault / "Tags" / "tech"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "deprecated.md").write_text("# stale\n")
+    state_dir = tmp_path / "sync"
+    r = subprocess.run(
+        [PYTHON, str(ROOT / "sync.py"), "--rebuild-hubs",
+         "--vault-root", str(vault),
+         "--state-dir", str(state_dir)],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    # Stale hub note removed
+    assert not (stale_dir / "deprecated.md").exists()
+    # New hub for tech/typescript exists with the session listed
+    new_hub = vault / "Tags" / "tech" / "typescript.md"
+    assert new_hub.exists(), list((vault / "Tags").rglob("*"))
+    assert "2026-05-28-1534-forge" in new_hub.read_text()
+
+
 def test_apply_does_not_duplicate_project_entry_after_state_reset(tmp_path):
     projects_dir = tmp_path / "projects" / "-Users-x-forge"
     projects_dir.mkdir(parents=True)

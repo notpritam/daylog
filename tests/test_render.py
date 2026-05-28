@@ -6,6 +6,7 @@ from extract import SessionRecord
 from render import (
     render_session_file, render_daily_block, render_project_block, render_weekly_line,
     session_filename, daily_filename, weekly_filename, week_of,
+    render_related_section, render_hub_note,
 )
 
 def _sample():
@@ -96,3 +97,48 @@ def test_render_daily_tag_index_emits_marker_and_sorted_unique():
     idx_p = out.index("#project/forge")
     idx_s = out.index("#session")
     assert idx_a < idx_p < idx_s
+
+
+def test_session_file_no_daily_backlink():
+    rec = _sample()
+    md = render_session_file(rec)
+    assert "← Daily note" not in md
+    assert "[[Projects/Forge|→ Project]]" in md
+
+
+def test_session_file_has_related_section():
+    rec = _sample()
+    md = render_session_file(rec)
+    assert "## Related" in md
+    # _sample has type/decision, type/feature, status/blocked
+    assert "[[Tags/type/decision]]" in md
+    assert "[[Tags/status/blocked]]" in md
+    # session and project tags must NOT produce hub wikilinks
+    assert "[[Tags/session]]" not in md
+    assert "[[Tags/project/forge]]" not in md
+
+
+def test_render_related_section_skips_session_and_project_tags():
+    out = render_related_section([
+        "session", "project/forge", "type/decision", "tech/typescript", "status/done",
+    ])
+    assert "[[Tags/session]]" not in out
+    assert "[[Tags/project/forge]]" not in out
+    assert "[[Tags/type/decision]]" in out
+    assert "[[Tags/tech/typescript]]" in out
+    assert "[[Tags/status/done]]" in out
+
+
+def test_render_hub_note_sorts_newest_first():
+    sessions = [
+        {"path": "Daily/Sessions/2026-05-27-0900-forge", "project": "Forge",
+         "start_time": datetime(2026, 5, 27, 9, 0, tzinfo=timezone.utc), "summary": "older"},
+        {"path": "Daily/Sessions/2026-05-28-1534-forge", "project": "Forge",
+         "start_time": datetime(2026, 5, 28, 15, 34, tzinfo=timezone.utc), "summary": "newer"},
+    ]
+    out = render_hub_note("tech", "typescript", sessions)
+    assert "# tech/typescript" in out
+    assert "<!-- daylog:rebuild-on-sync -->" in out
+    idx_newer = out.index("newer")
+    idx_older = out.index("older")
+    assert idx_newer < idx_older
